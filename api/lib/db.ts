@@ -140,10 +140,22 @@ export function ensureAccountReconciliationColumns(): Promise<void> {
   return reconciliationColumnsReady;
 }
 
+// Retención en la fuente Colombia sobre rendimientos financieros diarios (cuentas de ahorro Nu):
+// Base mínima legal: 0,055 UVT diarios (UVT 2026 = $52.374 COP ⇒ $2.880,57 COP/día).
+// Si la suma de rendimientos brutos diarios de todas las cuentas Nu COP del usuario alcanza o supera
+// ese umbral, se descuenta el 7% de retención en la fuente sobre cada cuenta Nu; si no, 0%.
+export const COLOMBIA_UVT_COP = 52374;
+export const COLOMBIA_RETEFUENTE_DAILY_UVT = 0.055;
+export const COLOMBIA_RETEFUENTE_DAILY_THRESHOLD_COP = Number(
+  (COLOMBIA_UVT_COP * COLOMBIA_RETEFUENTE_DAILY_UVT).toFixed(2)
+); // 2880.57
+export const COLOMBIA_RETEFUENTE_RATE = 0.07;
+
 export interface DailyInterestAccrualResult {
   accountId: string;
   accountName: string;
   daysApplied: number;
+  withholdingTaxApplied: boolean;
   interestEarned: number;
   newAccumulatedInterest: number;
   newBalance: number;
@@ -154,8 +166,13 @@ export interface DailyInterestAccrualResult {
  * y saldo positivo cuya `last_interest_date` sea anterior a la fecha actual en Colombia ('America/Bogota').
  *
  * Fórmula de Tasa Efectiva Anual (E.A.) a interés compuesto por `d` días:
- *   factor = (1 + (annual_interest_rate / 100)) ^ (d / 365) - 1
- *   interés_ganado = ROUND(current_balance * factor, 2)
+ *   tasa_diaria_bruta = ROUND((1 + (annual_interest_rate / 100)) ^ (1 / 365) - 1, 8)
+ *   Condicional Nu Colombia (COP): si la suma de (saldo × tasa_diaria_bruta) de todas las cuentas Nu
+ *   del mismo usuario es >= 0,055 UVT ($2.880,57 COP/día en 2026), aplica retención en la fuente del 7%:
+ *     tasa_diaria_neta = tasa_diaria_bruta * 0.93
+ *   En caso contrario (o en cuentas que no son Nu):
+ *     tasa_diaria_neta = tasa_diaria_bruta
+ *   interés_ganado = ROUND(current_balance * ((1 + tasa_diaria_neta) ^ d - 1), 2)
  */
 export async function applyDailyCompoundInterest(
   userId?: string
@@ -177,32 +194,72 @@ export async function applyDailyCompoundInterest(
     id: string;
     name: string;
     days_applied: number;
+    applies_retefuente: boolean;
     interest_earned: string;
     accumulated_interest: string;
     current_balance: string;
   }>(
-    `WITH pending AS (
+    `WITH active_rates AS (
        SELECT
          a.id,
+         a.user_id,
          a.name,
-         ((CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date - a.last_interest_date) AS days_applied,
+         a.currency,
+         a.current_balance,
+         a.annual_interest_rate,
+         a.last_interest_date,
+         (a.currency = 'COP' AND LOWER(TRIM(a.name)) ~ '(^|\\s)(nu|nubank)(\\s|$)') AS is_nu_account,
          ROUND(
            (
-             a.current_balance * (
+             POWER(1.0 + (a.annual_interest_rate::double precision / 100.0), 1.0 / 365.0) - 1.0
+           )::numeric,
+           8
+         ) AS daily_gross_rate
+       FROM accounts a
+       WHERE a.is_active = TRUE
+         AND a.annual_interest_rate > 0
+         AND a.current_balance > 0
+         AND ($1::text IS NULL OR a.user_id = $1)
+     ),
+     nu_totals AS (
+       SELECT
+         user_id,
+         SUM(current_balance * daily_gross_rate) AS total_nu_daily_gross_yield
+       FROM active_rates
+       WHERE is_nu_account = TRUE
+       GROUP BY user_id
+     ),
+     pending AS (
+       SELECT
+         ar.id,
+         ar.name,
+         ((CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date - ar.last_interest_date) AS days_applied,
+         (
+           ar.is_nu_account
+           AND COALESCE(nt.total_nu_daily_gross_yield, 0) >= $2::numeric
+         ) AS applies_retefuente,
+         ROUND(
+           (
+             ar.current_balance * (
                POWER(
-                 1.0 + (a.annual_interest_rate::double precision / 100.0),
-                 (((CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date - a.last_interest_date)::double precision / 365.0)
+                 1.0 + (
+                   ar.daily_gross_rate::double precision *
+                   CASE
+                     WHEN ar.is_nu_account
+                       AND COALESCE(nt.total_nu_daily_gross_yield, 0) >= $2::numeric
+                       THEN (1.0 - $3::double precision)
+                     ELSE 1.0
+                   END
+                 ),
+                 ((CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date - ar.last_interest_date)::double precision
                ) - 1.0
              )
            )::numeric,
            2
          ) AS interest_earned
-       FROM accounts a
-       WHERE a.is_active = TRUE
-         AND a.annual_interest_rate > 0
-         AND a.current_balance > 0
-         AND a.last_interest_date < (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date
-         AND ($1::text IS NULL OR a.user_id = $1)
+       FROM active_rates ar
+       LEFT JOIN nu_totals nt ON nt.user_id = ar.user_id
+       WHERE ar.last_interest_date < (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date
      )
      UPDATE accounts a
      SET
@@ -216,16 +273,18 @@ export async function applyDailyCompoundInterest(
        a.id,
        a.name,
        p.days_applied,
+       p.applies_retefuente,
        p.interest_earned,
        a.accumulated_interest,
        a.current_balance`,
-    [userId || null]
+    [userId || null, COLOMBIA_RETEFUENTE_DAILY_THRESHOLD_COP, COLOMBIA_RETEFUENTE_RATE]
   );
 
   return result.rows.map((r) => ({
     accountId: r.id,
     accountName: r.name,
     daysApplied: Number(r.days_applied),
+    withholdingTaxApplied: Boolean(r.applies_retefuente),
     interestEarned: Number(r.interest_earned),
     newAccumulatedInterest: Number(r.accumulated_interest),
     newBalance: Number(r.current_balance),

@@ -32,6 +32,7 @@ import {
   CheckCircle2,
   Sparkles,
   Tags,
+  Search,
   X,
 } from 'lucide-react';
 import styles from './Canvas.module.css';
@@ -56,7 +57,20 @@ interface AccountRecord {
   is_active: boolean;
 }
 
-function getAccountReconciliation(acc: AccountRecord) {
+// Retención en la fuente Colombia (0,055 UVT 2026 = $2.880,57 COP/día · tarifa 7% en cuentas Nu)
+const COLOMBIA_RETEFUENTE_DAILY_THRESHOLD_COP = 2880.57;
+const COLOMBIA_RETEFUENTE_RATE = 0.07;
+
+function isNuCopAccount(acc: AccountRecord): boolean {
+  return acc.currency === 'COP' && /(^|\s)(nu|nubank)(\s|$)/i.test((acc.name || '').trim());
+}
+
+function getRoundedDailyGrossRate(annualRate: number): number {
+  if (annualRate <= 0) return 0;
+  return Number((Math.pow(1 + annualRate / 100, 1 / 365) - 1).toFixed(8));
+}
+
+function getAccountReconciliation(acc: AccountRecord, allAccounts: AccountRecord[] = []) {
   const calculated = Number(acc.current_balance || 0);
   const hasReconciled =
     acc.reconciled_balance !== null &&
@@ -72,8 +86,25 @@ function getAccountReconciliation(acc: AccountRecord) {
 
   const annualRate = Number(acc.annual_interest_rate || 0);
   const accumulatedInterest = Number(acc.accumulated_interest || 0);
-  const dailyRateFactor =
-    annualRate > 0 ? Math.pow(1 + annualRate / 100, 1 / 365) - 1 : 0;
+  const dailyGrossRate = getRoundedDailyGrossRate(annualRate);
+
+  const pool = allAccounts.length > 0 ? allAccounts : [acc];
+  const isNu = isNuCopAccount(acc);
+  const totalNuDailyGrossYield = isNu
+    ? pool.reduce((sum, item) => {
+        if (!item.is_active || !isNuCopAccount(item)) return sum;
+        const bal = Number(item.current_balance || 0);
+        const rate = Number(item.annual_interest_rate || 0);
+        if (bal <= 0 || rate <= 0) return sum;
+        return sum + bal * getRoundedDailyGrossRate(rate);
+      }, 0)
+    : 0;
+
+  const appliesWithholdingTax =
+    isNu && totalNuDailyGrossYield >= COLOMBIA_RETEFUENTE_DAILY_THRESHOLD_COP;
+  const dailyRateFactor = appliesWithholdingTax
+    ? dailyGrossRate * (1 - COLOMBIA_RETEFUENTE_RATE)
+    : dailyGrossRate;
   const estimatedDailyGain =
     annualRate > 0 && calculated > 0
       ? Number((calculated * dailyRateFactor).toFixed(2))
@@ -89,6 +120,7 @@ function getAccountReconciliation(acc: AccountRecord) {
     annualRate,
     accumulatedInterest,
     dailyRateFactor,
+    appliesWithholdingTax,
     estimatedDailyGain,
   };
 }
@@ -251,10 +283,260 @@ function formatCompactMillionsCOP(value: number): string {
   return formatCurrencyCOP(value);
 }
 
+const SHORT_MONTH_NAMES: Record<string, string> = {
+  '01': 'ene',
+  '02': 'feb',
+  '03': 'mar',
+  '04': 'abr',
+  '05': 'may',
+  '06': 'jun',
+  '07': 'jul',
+  '08': 'ago',
+  '09': 'sep',
+  '10': 'oct',
+  '11': 'nov',
+  '12': 'dic',
+};
+
+type FlowViewMode = 'calendar' | 'paycycle';
+type PayCycleCutoff = 'auto' | number;
+
+interface CashFlowRow {
+  rawMonth: string;
+  month: string;
+  rangeLabel: string;
+  isCurrent: boolean;
+  isPartial: boolean;
+  ingresos: number;
+  gastos: number;
+  balanceMes: number;
+  tasaAhorro: number;
+  balanceAcumulado: number;
+  ahorroMes: number;
+  directToSavings: number;
+  remanenteLibre: number;
+  transactions: TransactionRecord[];
+}
+
 function formatMonthLabel(yyyyMm: string): string {
   const [year, month] = yyyyMm.split('-');
   const monthName = MONTH_NAMES[month] || yyyyMm;
   return `${monthName} ${year}`;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function parseYmd(ymd: string): [number, number, number] {
+  const [y, m, d] = ymd.slice(0, 10).split('-').map(Number);
+  return [y || 2026, m || 1, d || 1];
+}
+
+function formatYmd(y: number, m: number, d: number): string {
+  return `${y}-${pad2(m)}-${pad2(d)}`;
+}
+
+function subtractOneDayYmd(ymd: string): string {
+  const [y, m, d] = parseYmd(ymd);
+  const dt = new Date(Date.UTC(y, m - 1, d - 1));
+  return formatYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+function getLastDayOfMonthYmd(yyyyMm: string): string {
+  const [y, m] = yyyyMm.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m, 0));
+  return formatYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+function getTodayLocalYmd(): string {
+  const now = new Date();
+  return formatYmd(now.getFullYear(), now.getMonth() + 1, now.getDate());
+}
+
+function formatShortDateEs(ymd: string, includeYear = false): string {
+  const [y, m, d] = parseYmd(ymd);
+  const label = `${d} ${SHORT_MONTH_NAMES[pad2(m)] || pad2(m)}`;
+  return includeYear ? `${label} ${y}` : label;
+}
+
+function capitalizeWord(str: string): string {
+  return str ? str.charAt(0).toUpperCase() + str.slice(1) : str;
+}
+
+function formatCycleTitle(startYmd: string, endYmd: string | null): string {
+  const [sy, sm] = parseYmd(startYmd);
+  const startMon = capitalizeWord(SHORT_MONTH_NAMES[pad2(sm)] || pad2(sm));
+  if (!endYmd) {
+    return `${MONTH_NAMES[pad2(sm)] || startMon} ${sy}`;
+  }
+  const [ey, em] = parseYmd(endYmd);
+  const endMon = capitalizeWord(SHORT_MONTH_NAMES[pad2(em)] || pad2(em));
+  if (sy === ey && sm === em) {
+    return `${MONTH_NAMES[pad2(sm)] || startMon} ${sy}`;
+  }
+  if (sy === ey) {
+    return `${startMon} – ${endMon} ${sy}`;
+  }
+  return `${startMon} ${sy} – ${endMon} ${ey}`;
+}
+
+function detectSalaryStartDates(transactions: TransactionRecord[], trm: number): string[] {
+  const candidates = transactions
+    .filter((tx) => {
+      if (tx.category_type !== 'INGRESO_FIJO') return false;
+      const sub = (tx.sub_category_name || '').toLowerCase();
+      const desc = (tx.description || '').toLowerCase();
+      return (
+        sub.includes('salario') ||
+        sub.includes('nomina') ||
+        sub.includes('nómina') ||
+        desc.includes('salario') ||
+        desc.includes('nomina') ||
+        desc.includes('nómina')
+      );
+    })
+    .map((tx) => {
+      const raw = Number(tx.amount || 0);
+      return {
+        date: tx.date.slice(0, 10),
+        amountCop: tx.currency === 'USD' ? raw * trm : raw,
+      };
+    })
+    .filter((item) => item.amountCop > 0 && item.date.length === 10);
+
+  if (candidates.length === 0) return [];
+  const maxSalaryCop = Math.max(...candidates.map((c) => c.amountCop));
+  const threshold = maxSalaryCop * 0.5;
+
+  const uniqueDates = Array.from(
+    new Set(candidates.filter((c) => c.amountCop >= threshold).map((c) => c.date))
+  ).sort();
+
+  return uniqueDates;
+}
+
+function getFixedCycleBounds(ymd: string, cutoffDay: number): { start: string; end: string } {
+  const [y, m, d] = parseYmd(ymd);
+  if (cutoffDay <= 1) {
+    const ym = `${y}-${pad2(m)}`;
+    return { start: `${ym}-01`, end: getLastDayOfMonthYmd(ym) };
+  }
+  let startY = y;
+  let startM = m;
+  if (d < cutoffDay) {
+    startM -= 1;
+    if (startM < 1) {
+      startM = 12;
+      startY -= 1;
+    }
+  }
+  let endY = startY;
+  let endM = startM + 1;
+  if (endM > 12) {
+    endM = 1;
+    endY += 1;
+  }
+  return {
+    start: formatYmd(startY, startM, cutoffDay),
+    end: formatYmd(endY, endM, cutoffDay - 1),
+  };
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function matchesTransactionSearch(tx: TransactionRecord, rawQuery: string): boolean {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return true;
+
+  const amountNum = Number(tx.amount || 0);
+  const amountFixed = Number.isFinite(amountNum) ? amountNum.toFixed(2) : '';
+  const amountInt = Number.isFinite(amountNum) ? String(Math.trunc(amountNum)) : '';
+  const amountFormatted = Number.isFinite(amountNum) ? formatNumberCOP(amountNum) : '';
+  const amountFormattedInt = Number.isFinite(amountNum)
+    ? new Intl.NumberFormat('es-CO', { maximumFractionDigits: 0 }).format(Math.trunc(amountNum))
+    : '';
+  const destNum =
+    tx.destination_amount !== null && tx.destination_amount !== undefined
+      ? Number(tx.destination_amount)
+      : null;
+  const destStrings =
+    destNum !== null && Number.isFinite(destNum)
+      ? [String(destNum), destNum.toFixed(2), String(Math.trunc(destNum)), formatNumberCOP(destNum)]
+      : [];
+
+  const searchableText = normalizeSearchText(
+    [
+      tx.date,
+      tx.description,
+      tx.category_name,
+      tx.sub_category_name,
+      tx.account_name,
+      tx.destination_account_name || '',
+      tx.currency,
+      formatCategoryTypeLabel(tx.category_type),
+      String(tx.amount ?? ''),
+      amountFixed,
+      amountInt,
+      amountFormatted,
+      amountFormattedInt,
+      ...destStrings,
+    ].join(' ')
+  );
+
+  const amountDigitPool = [
+    amountInt,
+    amountFixed.replace('.', ''),
+    ...(destNum !== null && Number.isFinite(destNum)
+      ? [String(Math.trunc(destNum)), destNum.toFixed(2).replace('.', '')]
+      : []),
+  ];
+
+  const tokens = trimmed.split(/\s+/);
+  return tokens.every((token) => {
+    const normToken = normalizeSearchText(token);
+    if (searchableText.includes(normToken)) return true;
+
+    // Permitir buscar montos con formato (ej. "$2.580.000", "384.350", "1,414.29", "1414,29")
+    const strippedCurrency = normToken.replace(/^(us\$|\$)/, '');
+    if (/^[\d.,]+$/.test(strippedCurrency)) {
+      const asDotDecimal = strippedCurrency.replace(',', '.');
+      if (amountFixed.includes(asDotDecimal) || String(tx.amount ?? '').includes(asDotDecimal)) {
+        return true;
+      }
+      const digitsOnly = strippedCurrency.replace(/[.,]/g, '');
+      if (digitsOnly.length > 0 && amountDigitPool.some((pool) => pool.includes(digitsOnly))) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+function readStoredFlowViewMode(): FlowViewMode {
+  try {
+    const stored = window.localStorage.getItem('finance_flow_view_mode');
+    return stored === 'paycycle' ? 'paycycle' : 'calendar';
+  } catch {
+    return 'calendar';
+  }
+}
+
+function readStoredPayCycleCutoff(): PayCycleCutoff {
+  try {
+    const stored = window.localStorage.getItem('finance_pay_cycle_cutoff');
+    if (!stored || stored === 'auto') return 'auto';
+    const parsed = Number(stored);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 28) return parsed;
+    return 'auto';
+  } catch {
+    return 'auto';
+  }
 }
 
 function formatCategoryTypeLabel(type: string): string {
@@ -284,6 +566,11 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [selectedSubcategoryName, setSelectedSubcategoryName] = useState<string | null>(null);
   const [selectedFlowMonth, setSelectedFlowMonth] = useState<string | null>(null);
+  const [flowTxSearchQuery, setFlowTxSearchQuery] = useState<string>('');
+  const [flowTxTypeFilter, setFlowTxTypeFilter] = useState<string>('ALL');
+  const [flowTxAccountFilter, setFlowTxAccountFilter] = useState<string>('ALL');
+  const [flowViewMode, setFlowViewMode] = useState<FlowViewMode>(readStoredFlowViewMode);
+  const [payCycleCutoff, setPayCycleCutoff] = useState<PayCycleCutoff>(readStoredPayCycleCutoff);
   const [confirmDeleteTxId, setConfirmDeleteTxId] = useState<string | null>(null);
   const [deletingTxId, setDeletingTxId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -822,33 +1109,293 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
         )
       : [];
 
-  // 6. Flujo Mensual con Balance Acumulado (v_monthly_canvas)
-  let runningAccumulated = 0;
-  const monthlyCashFlow = monthlyRows.map((row) => {
-    const ingresos = Number(row.total_income || 0);
-    const gastos = Number(row.total_expenses || 0);
-    const balanceMes = ingresos - gastos;
-    runningAccumulated += balanceMes;
-    const tasaAhorro = ingresos > 0 ? Number(((balanceMes / ingresos) * 100).toFixed(1)) : 0;
-    const ahorroMes = Number(row.total_savings || 0) + Number(row.total_investments || 0);
+  // 6. Flujo Mensual / Ciclo de Pago con Balance Acumulado y Remanente Libre
+  const handleFlowViewModeChange = (mode: FlowViewMode) => {
+    setFlowViewMode(mode);
+    setSelectedFlowMonth(null);
+    setConfirmDeleteTxId(null);
+    setDeleteError(null);
+    try {
+      window.localStorage.setItem('finance_flow_view_mode', mode);
+    } catch {
+      // Ignorar si localStorage no está disponible
+    }
+  };
 
-    return {
-      rawMonth: row.month,
-      month: formatMonthLabel(row.month),
-      ingresos,
-      gastos,
-      balanceMes,
-      tasaAhorro,
-      balanceAcumulado: runningAccumulated,
-      ahorroMes,
-    };
-  });
+  const handlePayCycleCutoffChange = (value: string) => {
+    const next: PayCycleCutoff =
+      value === 'auto' ? 'auto' : Math.min(28, Math.max(1, Number(value) || 20));
+    setPayCycleCutoff(next);
+    setSelectedFlowMonth(null);
+    setConfirmDeleteTxId(null);
+    setDeleteError(null);
+    try {
+      window.localStorage.setItem('finance_pay_cycle_cutoff', String(next));
+    } catch {
+      // Ignorar si localStorage no está disponible
+    }
+  };
+
+  const savingsAccountIds = new Set(
+    accounts.filter((acc) => acc.type.toLowerCase() === 'ahorro').map((acc) => acc.id)
+  );
+  const toCop = (tx: TransactionRecord): number => {
+    const amt = Number(tx.amount || 0);
+    return tx.currency === 'USD' ? Number((amt * trm).toFixed(2)) : amt;
+  };
+  const todayYmd = getTodayLocalYmd();
+  const todayYm = todayYmd.slice(0, 7);
+  const detectedSalaryDates = detectSalaryStartDates(allTransactions, trm);
+  const isUsingAutoSalaryCycles = payCycleCutoff === 'auto' && detectedSalaryDates.length > 0;
+  const effectiveFixedCutoffDay = typeof payCycleCutoff === 'number' ? payCycleCutoff : 20;
+
+  let runningAccumulated = 0;
+  const monthlyCashFlow: CashFlowRow[] = (() => {
+    if (flowViewMode === 'calendar') {
+      return monthlyRows.map((row) => {
+        const monthTxs = allTransactions.filter((tx) => tx.month === row.month);
+        const ingresos = Number(row.total_income || 0);
+        const gastos = Number(row.total_expenses || 0);
+        const balanceMes = Number((ingresos - gastos).toFixed(2));
+        runningAccumulated = Number((runningAccumulated + balanceMes).toFixed(2));
+        const tasaAhorro = ingresos > 0 ? Number(((balanceMes / ingresos) * 100).toFixed(1)) : 0;
+        const ahorroMes = Number(
+          (Number(row.total_savings || 0) + Number(row.total_investments || 0)).toFixed(2)
+        );
+        const directToSavings = Number(
+          monthTxs
+            .filter(
+              (tx) =>
+                (tx.category_type === 'INGRESO_FIJO' || tx.category_type === 'INGRESO_VARIABLE') &&
+                savingsAccountIds.has(tx.account_id)
+            )
+            .reduce((sum, tx) => sum + toCop(tx), 0)
+            .toFixed(2)
+        );
+        const remanenteLibre = Number((balanceMes - ahorroMes).toFixed(2));
+        const isCurrent = row.month === todayYm;
+        const endYmd = isCurrent ? todayYmd : getLastDayOfMonthYmd(row.month);
+        const rangeLabel = `${formatShortDateEs(`${row.month}-01`)} – ${
+          isCurrent ? 'hoy' : formatShortDateEs(endYmd)
+        }`;
+
+        return {
+          rawMonth: row.month,
+          month: formatMonthLabel(row.month),
+          rangeLabel,
+          isCurrent,
+          isPartial: false,
+          ingresos,
+          gastos,
+          balanceMes,
+          tasaAhorro,
+          balanceAcumulado: runningAccumulated,
+          ahorroMes,
+          directToSavings,
+          remanenteLibre,
+          transactions: monthTxs,
+        };
+      });
+    }
+
+    // Modo Ciclo de Pago (auto por fecha de Salario o día fijo 1–28)
+    interface RawCycleBucket {
+      key: string;
+      title: string;
+      rangeLabel: string;
+      startYmd: string;
+      isCurrent: boolean;
+      isPartial: boolean;
+      transactions: TransactionRecord[];
+    }
+
+    const buckets: RawCycleBucket[] = [];
+
+    if (isUsingAutoSalaryCycles) {
+      const firstSalary = detectedSalaryDates[0];
+      const preTxs = allTransactions.filter((tx) => tx.date.slice(0, 10) < firstSalary);
+      if (preTxs.length > 0) {
+        const earliestDate = preTxs.reduce(
+          (min, tx) => (tx.date.slice(0, 10) < min ? tx.date.slice(0, 10) : min),
+          preTxs[0].date.slice(0, 10)
+        );
+        const preEnd = subtractOneDayYmd(firstSalary);
+        buckets.push({
+          key: `pre..${preEnd}`,
+          title: 'Previo a nómina',
+          rangeLabel: `${formatShortDateEs(earliestDate)} – ${formatShortDateEs(preEnd)}`,
+          startYmd: earliestDate,
+          isCurrent: false,
+          isPartial: true,
+          transactions: preTxs,
+        });
+      }
+
+      detectedSalaryDates.forEach((startYmd, idx) => {
+        const nextSalary = detectedSalaryDates[idx + 1] || null;
+        const endYmd = nextSalary ? subtractOneDayYmd(nextSalary) : null;
+        const cycleTxs = allTransactions.filter((tx) => {
+          const d = tx.date.slice(0, 10);
+          return d >= startYmd && (!nextSalary || d < nextSalary);
+        });
+        const isCurrent = !nextSalary;
+        buckets.push({
+          key: `${startYmd}..${endYmd || 'open'}`,
+          title: formatCycleTitle(startYmd, endYmd),
+          rangeLabel: `${formatShortDateEs(startYmd)} – ${
+            endYmd ? formatShortDateEs(endYmd) : 'hoy'
+          }`,
+          startYmd,
+          isCurrent,
+          isPartial: false,
+          transactions: cycleTxs,
+        });
+      });
+    } else {
+      const bucketMap = new Map<string, RawCycleBucket>();
+      allTransactions.forEach((tx) => {
+        const ymd = tx.date.slice(0, 10);
+        const { start, end } = getFixedCycleBounds(ymd, effectiveFixedCutoffDay);
+        const key = `${start}..${end}`;
+        let existing = bucketMap.get(key);
+        if (!existing) {
+          const isCurrent = todayYmd >= start && todayYmd <= end;
+          existing = {
+            key,
+            title: formatCycleTitle(start, end),
+            rangeLabel: `${formatShortDateEs(start)} – ${
+              isCurrent ? 'hoy' : formatShortDateEs(end)
+            }`,
+            startYmd: start,
+            isCurrent,
+            isPartial: false,
+            transactions: [],
+          };
+          bucketMap.set(key, existing);
+        }
+        existing.transactions.push(tx);
+      });
+      buckets.push(...Array.from(bucketMap.values()).sort((a, b) => a.startYmd.localeCompare(b.startYmd)));
+    }
+
+    return buckets.map((bucket) => {
+      let ingresos = 0;
+      let gastos = 0;
+      let ahorroMes = 0;
+      let directToSavings = 0;
+
+      bucket.transactions.forEach((tx) => {
+        const amtCop = toCop(tx);
+        if (tx.category_type === 'INGRESO_FIJO' || tx.category_type === 'INGRESO_VARIABLE') {
+          ingresos += amtCop;
+          if (savingsAccountIds.has(tx.account_id)) {
+            directToSavings += amtCop;
+          }
+        } else if (tx.category_type === 'GASTO') {
+          gastos += amtCop;
+        } else if (tx.category_type === 'AHORRO' || tx.category_type === 'INVERSION') {
+          ahorroMes += amtCop;
+        }
+      });
+
+      ingresos = Number(ingresos.toFixed(2));
+      gastos = Number(gastos.toFixed(2));
+      ahorroMes = Number(ahorroMes.toFixed(2));
+      directToSavings = Number(directToSavings.toFixed(2));
+      const balanceMes = Number((ingresos - gastos).toFixed(2));
+      runningAccumulated = Number((runningAccumulated + balanceMes).toFixed(2));
+      const tasaAhorro = ingresos > 0 ? Number(((balanceMes / ingresos) * 100).toFixed(1)) : 0;
+      const remanenteLibre = Number((balanceMes - ahorroMes).toFixed(2));
+
+      return {
+        rawMonth: bucket.key,
+        month: bucket.title,
+        rangeLabel: bucket.rangeLabel,
+        isCurrent: bucket.isCurrent,
+        isPartial: bucket.isPartial,
+        ingresos,
+        gastos,
+        balanceMes,
+        tasaAhorro,
+        balanceAcumulado: runningAccumulated,
+        ahorroMes,
+        directToSavings,
+        remanenteLibre,
+        transactions: bucket.transactions,
+      };
+    });
+  })();
+
+  const cashFlowTotals = monthlyCashFlow.reduce(
+    (acc, row) => ({
+      ingresos: Number((acc.ingresos + row.ingresos).toFixed(2)),
+      gastos: Number((acc.gastos + row.gastos).toFixed(2)),
+      balanceMes: Number((acc.balanceMes + row.balanceMes).toFixed(2)),
+      ahorroMes: Number((acc.ahorroMes + row.ahorroMes).toFixed(2)),
+      directToSavings: Number((acc.directToSavings + row.directToSavings).toFixed(2)),
+      remanenteLibre: Number((acc.remanenteLibre + row.remanenteLibre).toFixed(2)),
+    }),
+    { ingresos: 0, gastos: 0, balanceMes: 0, ahorroMes: 0, directToSavings: 0, remanenteLibre: 0 }
+  );
+  const cashFlowTotalSavingsRate =
+    cashFlowTotals.ingresos > 0
+      ? Number(((cashFlowTotals.balanceMes / cashFlowTotals.ingresos) * 100).toFixed(1))
+      : 0;
 
   const selectedMonthFlowSummary =
     monthlyCashFlow.find((m) => m.rawMonth === selectedFlowMonth) || null;
-  const selectedMonthTransactions = selectedFlowMonth
-    ? allTransactions.filter((tx) => tx.month === selectedFlowMonth)
+  const selectedMonthTransactions = selectedMonthFlowSummary
+    ? selectedMonthFlowSummary.transactions
     : [];
+
+  const selectedMonthAccountOptions = Array.from(
+    new Set(
+      selectedMonthTransactions
+        .flatMap((tx) => [tx.account_name, tx.destination_account_name || ''])
+        .filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b, 'es'));
+
+  const hasActiveFlowTxFilter =
+    flowTxSearchQuery.trim() !== '' ||
+    flowTxTypeFilter !== 'ALL' ||
+    flowTxAccountFilter !== 'ALL';
+
+  const filteredSelectedMonthTransactions = selectedMonthTransactions.filter((tx) => {
+    if (flowTxTypeFilter !== 'ALL') {
+      if (flowTxTypeFilter === 'INGRESO') {
+        if (tx.category_type !== 'INGRESO_FIJO' && tx.category_type !== 'INGRESO_VARIABLE') {
+          return false;
+        }
+      } else if (flowTxTypeFilter === 'AHORRO_INVERSION') {
+        if (tx.category_type !== 'AHORRO' && tx.category_type !== 'INVERSION') {
+          return false;
+        }
+      } else if (tx.category_type !== flowTxTypeFilter) {
+        return false;
+      }
+    }
+    if (flowTxAccountFilter !== 'ALL') {
+      if (
+        tx.account_name !== flowTxAccountFilter &&
+        tx.destination_account_name !== flowTxAccountFilter
+      ) {
+        return false;
+      }
+    }
+    return matchesTransactionSearch(tx, flowTxSearchQuery);
+  });
+
+  const filteredFlowTxTotalCop = filteredSelectedMonthTransactions.reduce(
+    (sum, tx) => sum + toCop(tx),
+    0
+  );
+
+  const resetFlowTxFilters = () => {
+    setFlowTxSearchQuery('');
+    setFlowTxTypeFilter('ALL');
+    setFlowTxAccountFilter('ALL');
+  };
 
   const uniquePortfolioTickers = Array.from(new Set(portfolio.map((p) => p.ticker)));
   const portfolioTickersLabel =
@@ -989,7 +1536,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
           reconcilingAccount.currency === 'USD' ? formatCurrencyUSD : formatCurrencyCOP;
         const calcBal = Number(reconcilingAccount.current_balance || 0);
         const initBal = Number(reconcilingAccount.initial_balance || 0);
-        const savedInfo = getAccountReconciliation(reconcilingAccount);
+        const savedInfo = getAccountReconciliation(reconcilingAccount, accounts);
         const netTxEffect = Number(
           (calcBal - initBal - savedInfo.accumulatedInterest).toFixed(2)
         );
@@ -1198,7 +1745,8 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                     {savedInfo.annualRate > 0 && (
                       <>
                         <br />
-                        Interés Compuesto ({savedInfo.annualRate}% E.A. ·{' '}
+                        Interés Compuesto ({savedInfo.annualRate}% E.A.
+                        {savedInfo.appliesWithholdingTax ? ' − 7% retefuente' : ''} ·{' '}
                         {(savedInfo.dailyRateFactor * 100).toFixed(4)}%/día):{' '}
                         <strong className={styles.monoEmerald}>
                           +{fmtAcc(savedInfo.accumulatedInterest)} acum.
@@ -1893,7 +2441,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                 {/* Sub-account badges from Neon DB (Clicables para Conciliación Estilo Excel) */}
                 <div className={styles.subAccountsGrid}>
                   {copLiquidAccounts.map((acc, idx) => {
-                    const rec = getAccountReconciliation(acc);
+                    const rec = getAccountReconciliation(acc, accounts);
                     const cardClass = rec.isDiscrepant
                       ? styles.subAccountCardDiscrepancy
                       : rec.isMatched
@@ -1970,7 +2518,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                     const fmtAcc =
                       acc.currency === 'USD' ? formatCurrencyUSD : formatCurrencyCOP;
                     const formattedDebt = fmtAcc(Math.abs(balance));
-                    const rec = getAccountReconciliation(acc);
+                    const rec = getAccountReconciliation(acc, accounts);
                     const cardClass = rec.isDiscrepant
                       ? styles.subAccountCardDiscrepancy
                       : hasDebt
@@ -2019,7 +2567,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                   })}
 
                   {usdLiquidAccounts.map((acc) => {
-                    const rec = getAccountReconciliation(acc);
+                    const rec = getAccountReconciliation(acc, accounts);
                     const cardClass = rec.isDiscrepant
                       ? styles.subAccountCardDiscrepancy
                       : rec.isMatched
@@ -2264,11 +2812,13 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                   </div>
                   <div className={styles.cardHintMuted}>
                     {copSavingsAccounts.length > 0 &&
-                    getAccountReconciliation(copSavingsAccounts[0]).annualRate > 0 ? (
+                    getAccountReconciliation(copSavingsAccounts[0], accounts).annualRate > 0 ? (
                       <>
-                        {getAccountReconciliation(copSavingsAccounts[0]).annualRate}% E.A. · +
+                        {getAccountReconciliation(copSavingsAccounts[0], accounts).annualRate}% E.A.
+                        · +
                         {formatCurrencyCOP(
-                          getAccountReconciliation(copSavingsAccounts[0]).estimatedDailyGain
+                          getAccountReconciliation(copSavingsAccounts[0], accounts)
+                            .estimatedDailyGain
                         )}
                         /día · Ver detalle →
                       </>
@@ -3142,6 +3692,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                       type="button"
                       onClick={() => {
                         setSelectedFlowMonth(null);
+                        resetFlowTxFilters();
                         setConfirmDeleteTxId(null);
                         setDeleteError(null);
                       }}
@@ -3151,7 +3702,8 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                     </button>
                     <div>
                       <h3 className={styles.taxonomyTitle}>
-                        Movimientos de {formatMonthLabel(selectedFlowMonth)} (
+                        Movimientos de{' '}
+                        {selectedMonthFlowSummary?.month || formatMonthLabel(selectedFlowMonth)} (
                         {selectedMonthTransactions.length}{' '}
                         {selectedMonthTransactions.length === 1 ? 'registro' : 'registros'})
                       </h3>
@@ -3165,9 +3717,24 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                           <strong className={styles.monoRose}>
                             {formatCurrencyCOP(selectedMonthFlowSummary.gastos)}
                           </strong>{' '}
-                          · Balance:{' '}
+                          · Superávit:{' '}
                           <strong className={styles.monoCyan}>
                             {formatCurrencyCOP(selectedMonthFlowSummary.balanceMes)}
+                          </strong>{' '}
+                          · Ahorro enviado:{' '}
+                          <strong className={styles.monoEmerald}>
+                            {formatCurrencyCOP(selectedMonthFlowSummary.ahorroMes)}
+                          </strong>{' '}
+                          · Remanente libre:{' '}
+                          <strong
+                            className={
+                              selectedMonthFlowSummary.remanenteLibre >= 0
+                                ? styles.monoEmerald
+                                : styles.monoRose
+                            }
+                          >
+                            {selectedMonthFlowSummary.remanenteLibre >= 0 ? '+' : ''}
+                            {formatCurrencyCOP(selectedMonthFlowSummary.remanenteLibre)}
                           </strong>
                         </p>
                       )}
@@ -3175,31 +3742,114 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                   </div>
                   <div>
                     <span className={styles.taxonomyBadge}>
-                      {formatMonthLabel(selectedFlowMonth)}
+                      {selectedMonthFlowSummary?.rangeLabel || formatMonthLabel(selectedFlowMonth)}
                     </span>
                   </div>
                 </div>
 
                 {selectedMonthTransactions.length === 0 ? (
                   <div className={styles.stateCard}>
-                    No hay movimientos registrados en {formatMonthLabel(selectedFlowMonth)}.
+                    No hay movimientos registrados en{' '}
+                    {selectedMonthFlowSummary?.month || formatMonthLabel(selectedFlowMonth)}.
                   </div>
                 ) : (
-                  <div className={styles.tableWrapper}>
-                    <table className={styles.table}>
-                      <thead className={styles.tableHead}>
-                        <tr>
-                          <th className={styles.th}>Fecha</th>
-                          <th className={styles.th}>Descripción</th>
-                          <th className={styles.th}>Categoría / Subcategoría</th>
-                          <th className={styles.th}>Tipo</th>
-                          <th className={styles.th}>Cuenta</th>
-                          <th className={styles.thRight}>Monto</th>
-                          <th className={styles.thRight}>Acción</th>
-                        </tr>
-                      </thead>
-                      <tbody className={styles.tableBody}>
-                        {selectedMonthTransactions.map((tx) => {
+                  <>
+                    <div className={styles.flowFilterBar}>
+                      <div className={styles.flowFilterInputs}>
+                        <div className={styles.flowSearchWrap}>
+                          <Search className={styles.flowSearchIcon} aria-hidden="true" />
+                          <input
+                            type="text"
+                            value={flowTxSearchQuery}
+                            onChange={(e) => setFlowTxSearchQuery(e.target.value)}
+                            placeholder="Buscar por descripción, categoría, cuenta, fecha o monto (ej. uber, 25000, Nu)..."
+                            aria-label="Buscar movimientos del período"
+                            className={styles.flowSearchInput}
+                          />
+                          {flowTxSearchQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setFlowTxSearchQuery('')}
+                              aria-label="Limpiar búsqueda"
+                              className={styles.flowSearchClearBtn}
+                            >
+                              <X style={{ width: '0.85rem', height: '0.85rem' }} />
+                            </button>
+                          )}
+                        </div>
+
+                        <select
+                          aria-label="Filtrar por tipo de movimiento"
+                          value={flowTxTypeFilter}
+                          onChange={(e) => setFlowTxTypeFilter(e.target.value)}
+                          className={styles.flowCutoffSelect}
+                        >
+                          <option value="ALL">Todos los tipos</option>
+                          <option value="GASTO">Gastos</option>
+                          <option value="INGRESO">Ingresos</option>
+                          <option value="AHORRO_INVERSION">Ahorro / Inversión</option>
+                          <option value="TRANSFERENCIA">Transferencias</option>
+                        </select>
+
+                        <select
+                          aria-label="Filtrar por cuenta"
+                          value={flowTxAccountFilter}
+                          onChange={(e) => setFlowTxAccountFilter(e.target.value)}
+                          className={styles.flowCutoffSelect}
+                        >
+                          <option value="ALL">Todas las cuentas</option>
+                          {selectedMonthAccountOptions.map((accName) => (
+                            <option key={accName} value={accName}>
+                              {accName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {hasActiveFlowTxFilter && (
+                        <div className={styles.flowFilterMeta}>
+                          <span>
+                            Mostrando{' '}
+                            <strong className={styles.monoCyan}>
+                              {filteredSelectedMonthTransactions.length}
+                            </strong>{' '}
+                            de {selectedMonthTransactions.length} · Suma:{' '}
+                            <strong className={styles.monoEmerald}>
+                              {formatCurrencyCOP(filteredFlowTxTotalCop)}
+                            </strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={resetFlowTxFilters}
+                            className={styles.flowFilterResetBtn}
+                          >
+                            Limpiar filtros
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {filteredSelectedMonthTransactions.length === 0 ? (
+                      <div className={styles.stateCard}>
+                        No se encontraron movimientos que coincidan con tu búsqueda en{' '}
+                        {selectedMonthFlowSummary?.month || formatMonthLabel(selectedFlowMonth)}.
+                      </div>
+                    ) : (
+                      <div className={styles.tableWrapper}>
+                        <table className={styles.table}>
+                          <thead className={styles.tableHead}>
+                            <tr>
+                              <th className={styles.th}>Fecha</th>
+                              <th className={styles.th}>Descripción</th>
+                              <th className={styles.th}>Categoría / Subcategoría</th>
+                              <th className={styles.th}>Tipo</th>
+                              <th className={styles.th}>Cuenta</th>
+                              <th className={styles.thRight}>Monto</th>
+                              <th className={styles.thRight}>Acción</th>
+                            </tr>
+                          </thead>
+                          <tbody className={styles.tableBody}>
+                            {filteredSelectedMonthTransactions.map((tx) => {
                           const txAmount = Number(tx.amount || 0);
                           const isInflow =
                             tx.category_type === 'INGRESO_FIJO' ||
@@ -3247,7 +3897,9 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                                 }
                               >
                                 {isInflow ? '+' : '-'}
-                                {formatCurrencyCOP(txAmount)}
+                                {tx.currency === 'USD'
+                                  ? formatCurrencyUSD(txAmount)
+                                  : formatCurrencyCOP(txAmount)}
                               </td>
                               <td className={styles.tdAction}>
                                 {isConfirming ? (
@@ -3299,32 +3951,110 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                             </tr>
                           );
                         })}
-                      </tbody>
-                    </table>
-                  </div>
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </>
                 )}
               </>
             ) : (
               <>
                 <div className={styles.monthlyBanner}>
-                  <h3 className={styles.taxonomyTitle}>Registro Mensual de Flujo de Caja</h3>
-                  <p className={styles.taxonomySubtitle}>
-                    Haz clic en cualquier mes para ver el listado detallado de sus movimientos y
-                    administrarlos.
-                  </p>
+                  <div>
+                    <h3 className={styles.taxonomyTitle}>
+                      {flowViewMode === 'paycycle'
+                        ? 'Registro de Flujo de Caja por Ciclo de Pago'
+                        : 'Registro Mensual de Flujo de Caja'}
+                    </h3>
+                    <p className={styles.taxonomySubtitle}>
+                      {flowViewMode === 'paycycle'
+                        ? isUsingAutoSalaryCycles
+                          ? `Agrupado automáticamente según tus fechas reales de salario (${detectedSalaryDates.length} pagos detectados). Haz clic en un ciclo para ver sus movimientos.`
+                          : payCycleCutoff === 'auto'
+                            ? `No se detectaron pagos de salario; usando corte fijo día ${effectiveFixedCutoffDay}. Haz clic en un ciclo para ver sus movimientos.`
+                            : `Corte fijo del día ${effectiveFixedCutoffDay} al día ${
+                                effectiveFixedCutoffDay === 1 ? 'fin de mes' : effectiveFixedCutoffDay - 1
+                              } del mes siguiente. Haz clic en un ciclo para ver sus movimientos.`
+                        : 'Agrupado por mes calendario (1 al último día del mes). Haz clic en cualquier mes para ver y administrar sus movimientos.'}
+                    </p>
+                  </div>
+
+                  <div className={styles.flowControlsGroup}>
+                    <div
+                      className={styles.flowToggleTrack}
+                      role="group"
+                      aria-label="Modo de agrupación de flujo de caja"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={flowViewMode === 'calendar'}
+                        onClick={() => handleFlowViewModeChange('calendar')}
+                        className={`${styles.flowToggleBtn} ${
+                          flowViewMode === 'calendar' ? styles.flowToggleBtnActive : ''
+                        }`}
+                      >
+                        Mes Calendario
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={flowViewMode === 'paycycle'}
+                        onClick={() => handleFlowViewModeChange('paycycle')}
+                        className={`${styles.flowToggleBtn} ${
+                          flowViewMode === 'paycycle' ? styles.flowToggleBtnActive : ''
+                        }`}
+                      >
+                        Ciclo de Pago
+                      </button>
+                    </div>
+
+                    {flowViewMode === 'paycycle' && (
+                      <select
+                        aria-label="Regla de corte del ciclo de pago"
+                        value={String(payCycleCutoff)}
+                        onChange={(e) => handlePayCycleCutoffChange(e.target.value)}
+                        className={styles.flowCutoffSelect}
+                      >
+                        <option value="auto">Corte: Fecha de Salario (auto)</option>
+                        {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => (
+                          <option key={day} value={String(day)}>
+                            Corte: Día {day}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                 </div>
 
                 <div className={styles.tableWrapper}>
                   <table className={styles.table}>
                     <thead className={styles.tableHead}>
                       <tr>
-                        <th className={styles.th}>Mes</th>
+                        <th className={styles.th}>
+                          {flowViewMode === 'paycycle' ? 'Ciclo' : 'Mes'}
+                        </th>
                         <th className={styles.thRight}>Ingresos</th>
                         <th className={styles.thRight}>Gastos</th>
-                        <th className={styles.thRight}>Balance Mes</th>
+                        <th
+                          className={styles.thRight}
+                          title="Ingresos menos Gastos (antes de traspasos a ahorro)"
+                        >
+                          Superávit (Ing − Gas)
+                        </th>
                         <th className={styles.thRight}>Tasa Ahorro</th>
+                        <th
+                          className={styles.thRight}
+                          title="Traspasos etiquetados como Ahorro o Inversión (+ ingresos directos en cuentas de ahorro)"
+                        >
+                          Ahorro Enviado
+                        </th>
+                        <th
+                          className={styles.thRight}
+                          title="Superávit menos Ahorro Enviado (positivo = quedó en cuentas; negativo = ahorraste excedente de un ciclo anterior)"
+                        >
+                          Remanente Libre
+                        </th>
                         <th className={styles.thRight}>Balance Acumulado</th>
-                        <th className={styles.thRight}>Ahorro (Mes)</th>
                       </tr>
                     </thead>
                     <tbody className={styles.tableBody}>
@@ -3333,28 +4063,98 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({ onLogout, userId }
                           key={row.rawMonth}
                           onClick={() => {
                             setSelectedFlowMonth(row.rawMonth);
+                            resetFlowTxFilters();
                             setConfirmDeleteTxId(null);
                             setDeleteError(null);
                           }}
                           className={styles.trClickable}
                         >
                           <td className={styles.tdMonthClickable}>
-                            <span>{row.month}</span>
+                            <span className={styles.periodTitleRow}>
+                              <span>{row.month}</span>
+                              {row.isCurrent && (
+                                <span className={styles.periodBadgeActive}>En curso</span>
+                              )}
+                              {row.isPartial && (
+                                <span className={styles.periodBadgePartial}>Parcial</span>
+                              )}
+                            </span>
+                            <span className={styles.periodRangeMeta}>
+                              {row.rangeLabel} · {row.transactions.length} mov.
+                            </span>
                             <span className={styles.rowDrillHint}>Ver movimientos →</span>
                           </td>
                           <td className={styles.tdIncome}>{formatCurrencyCOP(row.ingresos)}</td>
                           <td className={styles.tdExpense}>{formatCurrencyCOP(row.gastos)}</td>
                           <td className={styles.tdBalance}>{formatCurrencyCOP(row.balanceMes)}</td>
-                          <td className={styles.tdRate}>
-                            {row.tasaAhorro > 0 ? `${row.tasaAhorro}%` : '0.0%'}
+                          <td className={styles.tdRate}>{`${row.tasaAhorro.toFixed(1)}%`}</td>
+                          <td className={styles.tdSavings}>
+                            <span>{formatCurrencyCOP(row.ahorroMes)}</span>
+                            {row.directToSavings > 0 && (
+                              <span
+                                className={styles.tdSubHint}
+                                title="Ingresos que entraron directo a una cuenta de ahorro (ej. reembolsos)"
+                              >
+                                +{formatCurrencyCOP(row.directToSavings)} directo
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className={
+                              row.remanenteLibre >= 0
+                                ? styles.tdRemainderPos
+                                : styles.tdRemainderNeg
+                            }
+                          >
+                            {row.remanenteLibre >= 0 ? '+' : ''}
+                            {formatCurrencyCOP(row.remanenteLibre)}
                           </td>
                           <td className={styles.tdAccumulated}>
                             {formatCurrencyCOP(row.balanceAcumulado)}
                           </td>
-                          <td className={styles.tdSavings}>{formatCurrencyCOP(row.ahorroMes)}</td>
                         </tr>
                       ))}
                     </tbody>
+                    {monthlyCashFlow.length > 0 && (
+                      <tfoot className={styles.tableFoot}>
+                        <tr>
+                          <td className={styles.tdMonth}>Total acumulado</td>
+                          <td className={styles.tdIncome}>
+                            {formatCurrencyCOP(cashFlowTotals.ingresos)}
+                          </td>
+                          <td className={styles.tdExpense}>
+                            {formatCurrencyCOP(cashFlowTotals.gastos)}
+                          </td>
+                          <td className={styles.tdBalance}>
+                            {formatCurrencyCOP(cashFlowTotals.balanceMes)}
+                          </td>
+                          <td className={styles.tdRate}>
+                            {`${cashFlowTotalSavingsRate.toFixed(1)}%`}
+                          </td>
+                          <td className={styles.tdSavings}>
+                            <span>{formatCurrencyCOP(cashFlowTotals.ahorroMes)}</span>
+                            {cashFlowTotals.directToSavings > 0 && (
+                              <span className={styles.tdSubHint}>
+                                +{formatCurrencyCOP(cashFlowTotals.directToSavings)} directo
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className={
+                              cashFlowTotals.remanenteLibre >= 0
+                                ? styles.tdRemainderPos
+                                : styles.tdRemainderNeg
+                            }
+                          >
+                            {cashFlowTotals.remanenteLibre >= 0 ? '+' : ''}
+                            {formatCurrencyCOP(cashFlowTotals.remanenteLibre)}
+                          </td>
+                          <td className={styles.tdAccumulated}>
+                            {formatCurrencyCOP(cashFlowTotals.balanceMes)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
                   </table>
                 </div>
               </>
