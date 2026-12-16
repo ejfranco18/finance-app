@@ -1189,10 +1189,246 @@
 
 /* Registro Mensual Tab */
 .monthlyBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
   padding: 1.25rem;
   border-radius: 1rem;
   background-color: #0c1525;
   border: 1px solid #192c44;
+}
+
+.flowControlsGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.flowToggleTrack {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem;
+  border-radius: 0.65rem;
+  background-color: #070d17;
+  border: 1px solid #1e314b;
+  gap: 0.2rem;
+}
+
+.flowToggleBtn {
+  padding: 0.4rem 0.8rem;
+  border-radius: 0.48rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.flowToggleBtn:hover {
+  color: #e2e8f0;
+}
+
+.flowToggleBtnActive {
+  background-color: rgba(6, 182, 212, 0.18);
+  border-color: rgba(34, 211, 238, 0.55);
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(6, 182, 212, 0.2);
+}
+
+.flowCutoffSelect {
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.55rem;
+  background-color: #070d17;
+  border: 1px solid #1e314b;
+  color: #e2e8f0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  outline: none;
+  cursor: pointer;
+}
+
+.flowCutoffSelect:focus {
+  border-color: #22d3ee;
+}
+
+.periodTitleRow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.periodBadgeActive {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 600;
+  background-color: rgba(6, 182, 212, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  color: #67e8f9;
+}
+
+.periodBadgePartial {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 600;
+  background-color: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fcd34d;
+}
+
+.periodRangeMeta {
+  font-size: 11px;
+  font-weight: 400;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tdSubHint {
+  display: block;
+  font-size: 10px;
+  font-weight: 500;
+  color: #94a3b8;
+  margin-top: 0.1rem;
+}
+
+.tdRemainderPos {
+  padding: 0.75rem 1rem;
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 600;
+  color: #34d399;
+  white-space: nowrap;
+}
+
+.tdRemainderNeg {
+  padding: 0.75rem 1rem;
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 600;
+  color: #fbbf24;
+  white-space: nowrap;
+}
+
+.tableFoot {
+  background-color: #0f1b2b;
+  border-top: 1px solid #223958;
+  font-weight: 700;
+}
+
+.tableFoot td {
+  padding: 0.8rem 1rem;
+}
+
+.flowFilterBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border-radius: 0.75rem;
+  background-color: #0c1525;
+  border: 1px solid #192c44;
+}
+
+.flowFilterInputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  flex: 1 1 320px;
+}
+
+.flowSearchWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 260px;
+  min-width: 200px;
+}
+
+.flowSearchIcon {
+  position: absolute;
+  left: 0.7rem;
+  width: 0.9rem;
+  height: 0.9rem;
+  color: #64748b;
+  pointer-events: none;
+}
+
+.flowSearchInput {
+  width: 100%;
+  padding: 0.48rem 2rem 0.48rem 2.1rem;
+  border-radius: 0.55rem;
+  background-color: #070d17;
+  border: 1px solid #1e314b;
+  color: #f1f5f9;
+  font-size: 0.78rem;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.flowSearchInput::placeholder {
+  color: #64748b;
+}
+
+.flowSearchInput:focus {
+  border-color: #22d3ee;
+}
+
+.flowSearchClearBtn {
+  position: absolute;
+  right: 0.45rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.2rem;
+  border: none;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.flowSearchClearBtn:hover {
+  color: #ffffff;
+  background-color: rgba(148, 163, 184, 0.14);
+}
+
+.flowFilterMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.75rem;
+  color: #94a3b8;
+}
+
+.flowFilterResetBtn {
+  padding: 0.32rem 0.65rem;
+  border-radius: 0.45rem;
+  border: 1px solid rgba(34, 211, 238, 0.38);
+  background-color: rgba(6, 182, 212, 0.1);
+  color: #67e8f9;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.flowFilterResetBtn:hover {
+  background-color: rgba(6, 182, 212, 0.22);
+  color: #ffffff;
 }
 
 .tableWrapper {
